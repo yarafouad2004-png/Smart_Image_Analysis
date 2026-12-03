@@ -1,0 +1,826 @@
+﻿===== convolution.py =====
+"""2D convolution and spatial kernels (Gaussian, Laplacian, Sobel).
+
+Convolution:  g[m,n] = sum_i sum_j h[i,j] * f[m-i, n-j]
+Correlation:  g[m,n] = sum_i sum_j h[i,j] * f[m+i, n+j]
+Convolution equals correlation with the kernel rotated by 180 degrees.
+"""
+import numpy as np
+
+# ----------------------------------------------------------------- kernels
+LAPLACIAN = np.array([[0, 1, 0],
+                      [1, -4, 1],
+                      [0, 1, 0]], dtype=np.float64)
+
+SOBEL_X = np.array([[-1, 0, 1],
+                    [-2, 0, 2],
+                    [-1, 0, 1]], dtype=np.float64)
+
+SOBEL_Y = np.array([[-1, -2, -1],
+                    [0, 0, 0],
+                    [1, 2, 1]], dtype=np.float64)
+
+
+def gaussian_kernel(size: int = 5, sigma: float = 1.0) -> np.ndarray:
+    """Build a normalized 2D Gaussian kernel (sums to 1)."""
+    if size < 1 or size % 2 == 0:
+        raise ValueError("Kernel size must be a positive odd integer.")
+    if sigma <= 0:
+        raise ValueError("sigma must be > 0.")
+    r = size // 2
+    i, j = np.mgrid[-r:r + 1, -r:r + 1]
+    k = np.exp(-(i ** 2 + j ** 2) / (2.0 * sigma ** 2))
+    return k / k.sum()
+
+
+def get_kernel(name: str, size: int = 5, sigma: float = 1.0) -> np.ndarray:
+    """Return a kernel by name: gaussian, laplacian, sobel_x, sobel_y."""
+    name = name.lower()
+    if name == "gaussian":
+        return gaussian_kernel(size, sigma)
+    if name == "laplacian":
+        return LAPLACIAN.copy()
+    if name == "sobel_x":
+        return SOBEL_X.copy()
+    if name == "sobel_y":
+        return SOBEL_Y.copy()
+    raise ValueError(f"Unknown kernel: {name}")
+
+
+# ------------------------------------------------------------- convolution
+def _check_inputs(image: np.ndarray, kernel: np.ndarray) -> None:
+    if image.ndim != 2:
+        raise ValueError("image must be a 2D (grayscale) array.")
+    if kernel.ndim != 2:
+        raise ValueError("kernel must be 2D.")
+    if kernel.shape[0] % 2 == 0 or kernel.shape[1] % 2 == 0:
+        raise ValueError("kernel dimensions must be odd.")
+
+
+def correlate2d(image: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Sliding-window correlation with zero padding ('same' output size)."""
+    _check_inputs(image, kernel)
+    f = image.astype(np.float64)
+    kh, kw = kernel.shape
+    ph, pw = kh // 2, kw // 2
+    padded = np.pad(f, ((ph, ph), (pw, pw)), mode="constant")
+    out = np.zeros_like(f)
+    H, W = f.shape
+    # Instead of looping over every pixel, loop over the kernel entries:
+    # each kernel weight multiplies a shifted copy of the whole image.
+    for i in range(kh):
+        for j in range(kw):
+            out += kernel[i, j] * padded[i:i + H, j:j + W]
+    return out
+
+
+def convolve2d(image: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """True 2D convolution = correlation with the kernel flipped 180 degrees."""
+    _check_inputs(image, kernel)
+    return correlate2d(image, kernel[::-1, ::-1])
+
+
+def convolve2d_naive(image: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Pixel-by-pixel convolution, written exactly like the equation.
+
+    Slow (4 nested loops). Used only on small arrays to verify the fast
+    version and to teach the formula.
+    """
+    _check_inputs(image, kernel)
+    f = image.astype(np.float64)
+    kh, kw = kernel.shape
+    a, b = kh // 2, kw // 2
+    H, W = f.shape
+    out = np.zeros_like(f)
+    for m in range(H):
+        for n in range(W):
+            s = 0.0
+            for i in range(-a, a + 1):
+                for j in range(-b, b + 1):
+                    mm, nn = m - i, n - j
+                    if 0 <= mm < H and 0 <= nn < W:   # zero padding
+                        s += kernel[i + a, j + b] * f[mm, nn]
+            out[m, n] = s
+    return out
+
+
+# --------------------------------------------------------- image helpers
+def to_display(arr: np.ndarray) -> np.ndarray:
+    """Scale any float array to uint8 [0, 255] for display (min-max)."""
+    arr = np.asarray(arr, dtype=np.float64)
+    lo, hi = arr.min(), arr.max()
+    if hi - lo < 1e-12:
+        return np.zeros(arr.shape, dtype=np.uint8)
+    return ((arr - lo) / (hi - lo) * 255).astype(np.uint8)
+
+
+def apply_kernel(image: np.ndarray, name: str, size: int = 5,
+                 sigma: float = 1.0) -> np.ndarray:
+    """Convolve a grayscale image with a named kernel (float result)."""
+    return convolve2d(image, get_kernel(name, size, sigma))
+
+
+def sobel_edges(image: np.ndarray):
+    """Return (Gx, Gy, magnitude, direction_radians) of a grayscale image."""
+    gx = correlate2d(image, SOBEL_X)   # gradient convention: correlation
+    gy = correlate2d(image, SOBEL_Y)
+    magnitude = np.hypot(gx, gy)
+    direction = np.arctan2(gy, gx)
+    return gx, gy, magnitude, direction
+
+
+def demo_pixel_calculation(image: np.ndarray, kernel: np.ndarray,
+                           m: int, n: int) -> dict:
+    """Show how ONE output pixel of a convolution is computed.
+
+    Returns the image patch, the flipped kernel, the element-wise products
+    and their sum, which equals the output pixel value.
+    """
+    _check_inputs(image, kernel)
+    kh, kw = kernel.shape
+    ph, pw = kh // 2, kw // 2
+    padded = np.pad(image.astype(np.float64), ((ph, ph), (pw, pw)))
+    patch = padded[m:m + kh, n:n + kw]          # window centred at (m, n)
+    flipped = kernel[::-1, ::-1]
+    products = patch * flipped
+    return {"patch": patch, "flipped_kernel": flipped,
+            "products": products, "value": float(products.sum())}
+===== feature_extraction.py =====
+"""Phase 8: measurable features of a grayscale image (values 0..255)."""
+import numpy as np
+from scipy import ndimage
+
+SOBEL_X = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=np.float64)
+SOBEL_Y = SOBEL_X.T
+
+
+def _check_image(image):
+    """Return the image as float64; reject non-2D or out-of-range input."""
+    image = np.asarray(image, dtype=np.float64)
+    if image.ndim != 2 or image.size == 0:
+        raise ValueError("Expected a non-empty 2D grayscale image.")
+    if not np.isfinite(image).all() or image.min() < 0 or image.max() > 255:
+        raise ValueError("Pixel values must be in the range 0..255.")
+    return image
+
+
+def histogram(image):
+    """h[k] = number of pixels with intensity k, k = 0..255."""
+    levels = np.rint(_check_image(image)).astype(np.int64)
+    return np.bincount(levels.ravel(), minlength=256)
+
+
+def pixel_distribution(image):
+    """p[k] = h[k] / (M*N): probability of each intensity."""
+    h = histogram(image)
+    return h / h.sum()
+
+
+def edge_magnitude(image):
+    """Sobel gradient magnitude G = sqrt(Gx^2 + Gy^2)."""
+    f = _check_image(image)
+    gx = ndimage.convolve(f, SOBEL_X, mode="reflect")
+    gy = ndimage.convolve(f, SOBEL_Y, mode="reflect")
+    return np.hypot(gx, gy)
+
+
+def edge_map(image, threshold=100.0):
+    """True where the gradient magnitude exceeds the threshold."""
+    if threshold < 0:
+        raise ValueError("threshold must be non-negative.")
+    return edge_magnitude(image) > threshold
+
+
+def extract_features(image, threshold=100.0):
+    """Return the main statistical and edge features as a dictionary."""
+    f = _check_image(image)
+    low, high = f.min(), f.max()
+    michelson = (high - low) / (high + low) if high + low > 0 else 0.0
+    return {
+        "mean": float(f.mean()),                 # average brightness
+        "std": float(f.std()),                   # spread of intensities
+        "min": float(low),
+        "max": float(high),
+        "rms_contrast": float(f.std() / 255),    # std normalised to 0..1
+        "michelson_contrast": float(michelson),  # uses only the two extremes
+        "edge_density": float(edge_map(f, threshold).mean()),  # edge fraction
+    }
+===== fir_filters.py =====
+"""FIR filter design and separable image filtering.
+
+FIR:  y[n] = sum_k h[k] x[n-k]      H(z) = sum_k h[k] z^-k
+Design by the window method: h[k] = h_ideal[k] * w[k].
+"""
+import numpy as np
+from scipy import signal
+
+
+# ------------------------------------------------------------------ design
+def _check_design(num_taps: int, cutoff: float) -> None:
+    if num_taps < 3 or num_taps % 2 == 0:
+        raise ValueError("num_taps must be an odd integer >= 3.")
+    if not 0.0 < cutoff < 1.0:
+        raise ValueError("cutoff must be in (0, 1); 1 = Nyquist.")
+
+
+def design_lowpass_fir(num_taps: int = 21, cutoff: float = 0.3) -> np.ndarray:
+    """Windowed-sinc low-pass FIR (Hamming window), written from the math.
+
+    h_ideal[k] = sin(wc (k - a)) / (pi (k - a)),  a = (M-1)/2,  wc = cutoff*pi
+    """
+    _check_design(num_taps, cutoff)
+    wc = cutoff * np.pi
+    k = np.arange(num_taps)
+    alpha = (num_taps - 1) / 2
+    # np.sinc(x) = sin(pi x)/(pi x)  ->  sin(wc t)/(pi t) = (wc/pi) sinc(wc t/pi)
+    h_ideal = (wc / np.pi) * np.sinc(wc * (k - alpha) / np.pi)
+    h = h_ideal * np.hamming(num_taps)
+    return h / h.sum()          # unit gain at DC
+
+
+def design_highpass_fir(num_taps: int = 21, cutoff: float = 0.3) -> np.ndarray:
+    """High-pass by spectral inversion: h_hp = delta[k - alpha] - h_lp."""
+    _check_design(num_taps, cutoff)
+    h = -design_lowpass_fir(num_taps, cutoff)
+    h[(num_taps - 1) // 2] += 1.0
+    return h
+
+
+def design_fir_scipy(num_taps: int, cutoff: float, kind: str = "lowpass"):
+    """Reference design with scipy.signal.firwin (used only to verify ours)."""
+    return signal.firwin(num_taps, cutoff, window="hamming",
+                         pass_zero=(kind == "lowpass"))
+
+
+def get_fir(kind: str, num_taps: int = 21, cutoff: float = 0.3) -> np.ndarray:
+    kind = kind.lower()
+    if kind == "lowpass":
+        return design_lowpass_fir(num_taps, cutoff)
+    if kind == "highpass":
+        return design_highpass_fir(num_taps, cutoff)
+    raise ValueError(f"Unknown FIR type: {kind}")
+
+
+# --------------------------------------------------------------- analysis
+def impulse_response(h: np.ndarray, length=None) -> np.ndarray:
+    """Response to a unit impulse. For an FIR filter this is h itself."""
+    length = length or len(h)
+    delta = np.zeros(length); delta[0] = 1.0
+    return signal.lfilter(h, [1.0], delta)
+
+
+def frequency_response(h: np.ndarray, num_points: int = 512):
+    """Return (w, H) with w in [0, pi] and H(e^jw) = sum h[k] e^{-jwk}."""
+    w = np.linspace(0, np.pi, num_points)
+    k = np.arange(len(h))
+    H = np.exp(-1j * np.outer(w, k)) @ h
+    return w, H
+
+
+# -------------------------------------------------------------- filtering
+def convolve1d_manual(x: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Full 1D convolution y[n] = sum_k h[k] x[n-k] (length N+M-1)."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.zeros(len(x) + len(h) - 1)
+    for k, hk in enumerate(h):
+        y[k:k + len(x)] += hk * x      # each tap adds a shifted, scaled copy
+    return y
+
+
+def filter_rows(image: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """1D FIR filter along every row ('same' size, zero padding).
+
+    The 'same' output is the central part of the full convolution, which
+    removes the (M-1)/2 sample delay of the linear-phase filter.
+    """
+    f = image.astype(np.float64)
+    full = np.zeros((f.shape[0], f.shape[1] + len(h) - 1))
+    for k, hk in enumerate(h):
+        full[:, k:k + f.shape[1]] += hk * f
+    s = (len(h) - 1) // 2
+    return full[:, s:s + f.shape[1]]
+
+
+def apply_fir_separable(image: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Filter rows, then columns (equivalent to 2D kernel h[m] h[n])."""
+    if image.ndim != 2:
+        raise ValueError("image must be a 2D (grayscale) array.")
+    rows = filter_rows(image, h)
+    return filter_rows(rows.T, h).T
+
+
+def separable_kernel(h: np.ndarray) -> np.ndarray:
+    """The 2D kernel equivalent to separable filtering: outer(h, h)."""
+    return np.outer(h, h)
+===== frequency_analysis.py =====
+"""Phase 7: DTFT / 2D DFT frequency-domain analysis of grayscale images.
+
+DTFT : X(w) = sum_n x[n] e^(-jwn)                        (w is continuous)
+DFT  : X[k] = X(w) sampled at w = 2*pi*k/N               (N samples)
+2D   : F[u,v] = sum_m sum_n f[m,n] e^(-j2pi(um/M + vn/N))
+"""
+import numpy as np
+
+
+def _check_image(image):
+    """Return the image as float64; reject anything that is not a 2D array."""
+    image = np.asarray(image, dtype=np.float64)
+    if image.ndim != 2 or image.size == 0:
+        raise ValueError("Expected a non-empty 2D grayscale image.")
+    return image
+
+
+def dtft_1d(x, w):
+    """Evaluate the DTFT of a finite signal x at the frequencies w (rad/sample)."""
+    x = np.asarray(x, dtype=np.float64)
+    n = np.arange(x.size)                      # sample indices 0..N-1
+    return np.exp(-1j * np.outer(w, n)) @ x    # one row of the sum per frequency
+
+
+def dft2_manual(image):
+    """2D DFT from its definition (for small images, to show what FFT computes)."""
+    f = _check_image(image)
+    M, N = f.shape
+    u, v = np.arange(M), np.arange(N)
+    W_col = np.exp(-2j * np.pi * np.outer(u, u) / M)   # DFT along columns
+    W_row = np.exp(-2j * np.pi * np.outer(v, v) / N)   # DFT along rows
+    return W_col @ f @ W_row                           # separability
+
+
+def spectrum(image):
+    """FFT of the image with the DC term moved to the centre."""
+    return np.fft.fftshift(np.fft.fft2(_check_image(image)))
+
+
+def magnitude_spectrum(F):
+    """|F[u,v]|: strength of each spatial frequency."""
+    return np.abs(F)
+
+
+def log_magnitude(F):
+    """log(1 + |F|): compresses the large range so weak components are visible."""
+    return np.log1p(np.abs(F))
+
+
+def distance_grid(shape):
+    """Distance of every shifted bin from DC, in cycles/pixel."""
+    rows = np.fft.fftshift(np.fft.fftfreq(shape[0]))
+    cols = np.fft.fftshift(np.fft.fftfreq(shape[1]))
+    return np.hypot(rows[:, None], cols[None, :])
+
+
+def lowpass_mask(shape, cutoff, kind="gaussian"):
+    """Low-pass mask. cutoff is in cycles/pixel, 0 < cutoff <= 0.5.
+
+    ideal    : 1 inside the circle, 0 outside (causes ringing)
+    gaussian : exp(-D^2 / (2*cutoff^2)) (smooth, no ringing)
+    """
+    if not 0 < cutoff <= 0.5:
+        raise ValueError("cutoff must be in (0, 0.5] cycles/pixel.")
+    D = distance_grid(shape)
+    if kind == "ideal":
+        return (D <= cutoff).astype(np.float64)
+    if kind == "gaussian":
+        return np.exp(-(D ** 2) / (2 * cutoff ** 2))
+    raise ValueError("kind must be 'ideal' or 'gaussian'.")
+
+
+def apply_mask(image, mask):
+    """Filter in the frequency domain: g = IFFT(FFT(f) * H)."""
+    F = spectrum(image)
+    if mask.shape != F.shape:
+        raise ValueError("Mask and image must have the same shape.")
+    g = np.fft.ifft2(np.fft.ifftshift(F * mask))   # undo shift, then invert
+    return g.real                                  # imaginary part is round-off
+
+
+def split_frequencies(image, cutoff, kind="gaussian"):
+    """Return (low, high) parts. High mask = 1 - low mask, so low + high = image."""
+    image = _check_image(image)
+    H_low = lowpass_mask(image.shape, cutoff, kind)
+    return apply_mask(image, H_low), apply_mask(image, 1 - H_low)
+
+
+def low_frequency_energy_ratio(image, cutoff):
+    """Fraction of spectral energy (excluding DC) inside the cutoff radius."""
+    image = _check_image(image)
+    power = np.abs(spectrum(image - image.mean())) ** 2
+    total = power.sum()
+    if np.isclose(total, 0):
+        return 0.0                                 # flat image: nothing but DC
+    return float(power[distance_grid(image.shape) <= cutoff].sum() / total)
+
+ 
+===== iir_filters.py =====
+"""IIR (Butterworth) filter design and separable image filtering.
+
+IIR: y[n] = sum_k b[k] x[n-k] - sum_k a[k] y[n-k]      H(z) = B(z)/A(z)
+Butterworth: |H(jW)|^2 = 1 / (1 + (W/Wc)^(2N)), designed with the bilinear
+transform (pre-warped cutoff).
+"""
+import numpy as np
+from scipy import signal
+
+
+# ------------------------------------------------------------------ design
+def _check_design(order: int, cutoff: float) -> None:
+    if not isinstance(order, (int, np.integer)) or order < 1:
+        raise ValueError("order must be an integer >= 1.")
+    if order > 12:
+        raise ValueError("order > 12 is not supported (numerical safety).")
+    if not 0.0 < cutoff < 1.0:
+        raise ValueError("cutoff must be in (0, 1); 1 = Nyquist.")
+
+
+def design_butterworth(order: int = 4, cutoff: float = 0.3,
+                       kind: str = "lowpass"):
+    """Design a digital Butterworth filter. Returns (b, a).
+
+    cutoff is normalized: 1 = Nyquist, so cutoff=0.3 -> 0.3*pi rad/sample.
+    """
+    _check_design(order, cutoff)
+    kind = kind.lower()
+    if kind not in ("lowpass", "highpass"):
+        raise ValueError(f"Unknown IIR type: {kind}")
+    return signal.butter(order, cutoff, btype=kind)
+
+
+def design_butterworth_sos(order: int = 4, cutoff: float = 0.3,
+                           kind: str = "lowpass") -> np.ndarray:
+    """Same filter as second-order sections (numerically robust)."""
+    _check_design(order, cutoff)
+    kind = kind.lower()
+    if kind not in ("lowpass", "highpass"):
+        raise ValueError(f"Unknown IIR type: {kind}")
+    return signal.butter(order, cutoff, btype=kind, output="sos")
+
+
+# --------------------------------------------------------------- analysis
+def frequency_response(b, a, num_points: int = 512):
+    """Return (w, H) with H(e^jw) = B(e^jw)/A(e^jw), w in [0, pi]."""
+    w = np.linspace(0, np.pi, num_points)
+    z_inv = np.exp(-1j * w)
+    B = np.polyval(np.asarray(b)[::-1], z_inv)   # sum b[k] z^-k
+    A = np.polyval(np.asarray(a)[::-1], z_inv)
+    return w, B / A
+
+
+def poles_and_zeros(b, a):
+    """Poles = roots of A(z), zeros = roots of B(z) (in powers of z)."""
+    return np.roots(b), np.roots(a)
+
+
+def is_stable(a) -> bool:
+    """A causal IIR filter is stable iff all poles satisfy |p| < 1."""
+    return bool(np.all(np.abs(np.roots(a)) < 1.0))
+
+
+def impulse_response(b, a, length: int = 64) -> np.ndarray:
+    """Response to a unit impulse (infinite in theory; truncated here)."""
+    delta = np.zeros(length); delta[0] = 1.0
+    return signal.lfilter(b, a, delta)
+
+
+# -------------------------------------------------------------- filtering
+def difference_equation_manual(b, a, x) -> np.ndarray:
+    """Direct form I, written like the equation (a[0] must be 1)."""
+    b = np.asarray(b, dtype=np.float64); a = np.asarray(a, dtype=np.float64)
+    x = np.asarray(x, dtype=np.float64)
+    if abs(a[0] - 1.0) > 1e-12:
+        b, a = b / a[0], a / a[0]
+    y = np.zeros(len(x))
+    for n in range(len(x)):
+        acc = 0.0
+        for k in range(len(b)):
+            if n - k >= 0:
+                acc += b[k] * x[n - k]
+        for k in range(1, len(a)):
+            if n - k >= 0:
+                acc -= a[k] * y[n - k]
+        y[n] = acc
+    return y
+
+
+def apply_iir_separable(image: np.ndarray, sos: np.ndarray,
+                        zero_phase: bool = False) -> np.ndarray:
+    """Filter rows then columns with an IIR filter.
+
+    zero_phase=False : causal sosfilt (phase distortion, shifts edges)
+    zero_phase=True  : forward-backward sosfiltfilt (no phase distortion)
+    """
+    if image.ndim != 2:
+        raise ValueError("image must be a 2D (grayscale) array.")
+    f = image.astype(np.float64)
+    fn = signal.sosfiltfilt if zero_phase else signal.sosfilt
+    rows = fn(sos, f, axis=1)
+    return fn(sos, rows, axis=0)
+===== image_acquisition.py =====
+"""Image acquisition: load, validate, resize and convert images.
+
+An image is a 2D discrete signal f[m, n]; a color image has 3 such signals
+(R, G, B). Everything downstream in the project works on these arrays.
+"""
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+
+
+class ImageError(Exception):
+    """Raised when an image cannot be loaded or is invalid."""
+
+
+def load_image(path) -> np.ndarray:
+    """Load an image from disk as an RGB uint8 array of shape (H, W, 3)."""
+    path = Path(path)
+    if not path.exists():
+        raise ImageError(f"File not found: {path}")
+    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        raise ImageError(f"Unsupported file type: {path.suffix}")
+
+    # np.fromfile + imdecode (instead of cv2.imread) also works with
+    # non-ASCII Windows paths.
+    data = np.fromfile(str(path), dtype=np.uint8)
+    bgr = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ImageError(f"File is not a valid image: {path.name}")
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def decode_image_bytes(raw: bytes) -> np.ndarray:
+    """Decode an uploaded image (bytes) to RGB. Used by the Streamlit upload."""
+    if not raw:
+        raise ImageError("Empty file.")
+    bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ImageError("The uploaded file is not a valid image.")
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def validate_image(img: np.ndarray) -> None:
+    """Check that img is a non-empty 2D (gray) or 3-channel (RGB) array."""
+    if not isinstance(img, np.ndarray):
+        raise ImageError("Image must be a NumPy array.")
+    if img.size == 0:
+        raise ImageError("Image is empty.")
+    if img.ndim == 2:
+        return
+    if img.ndim == 3 and img.shape[2] == 3:
+        return
+    raise ImageError(f"Unexpected image shape: {img.shape}")
+
+
+def to_grayscale(img: np.ndarray) -> np.ndarray:
+    """Convert RGB to grayscale: Y = 0.299 R + 0.587 G + 0.114 B.
+
+    Returns a float64 array in [0, 255]. If img is already 2D it is
+    returned as float64 unchanged.
+    """
+    validate_image(img)
+    img = img.astype(np.float64)
+    if img.ndim == 2:
+        return img
+    weights = np.array([0.299, 0.587, 0.114])
+    return img @ weights  # (H, W, 3) @ (3,) -> (H, W)
+
+
+def resize_keep_aspect(img: np.ndarray, max_side: int = 512) -> np.ndarray:
+    """Shrink img so its longest side is at most max_side pixels.
+
+    Smaller images are returned unchanged. Large images make the manual
+    convolution slow, so the app resizes them first.
+    """
+    validate_image(img)
+    h, w = img.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side:
+        return img
+    scale = max_side / longest
+    new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+    return cv2.resize(img, new_size, interpolation=cv2.INTER_AREA)
+
+
+def image_info(img: np.ndarray) -> dict:
+    """Return basic facts about an image (for display in the dashboard)."""
+    validate_image(img)
+    h, w = img.shape[:2]
+    channels = 1 if img.ndim == 2 else img.shape[2]
+    return {
+        "height": h,
+        "width": w,
+        "channels": channels,
+        "dtype": str(img.dtype),
+        "total_pixels": h * w,
+        "min_value": float(img.min()),
+        "max_value": float(img.max()),
+    }
+
+
+def list_images(folder) -> list:
+    """List supported image files in a folder (sorted)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir()
+                  if p.suffix.lower() in SUPPORTED_EXTENSIONS)
+===== image_metrics.py =====
+"""MSE, PSNR and image comparison."""
+"""Phase 8: full-reference image quality metrics."""
+import numpy as np
+
+
+def mse(reference, test):
+    """MSE = (1/MN) * sum (reference - test)^2. Lower is better."""
+    a = np.asarray(reference, dtype=np.float64)   # float avoids uint8 wrap-around
+    b = np.asarray(test, dtype=np.float64)
+    if a.shape != b.shape or a.size == 0:
+        raise ValueError("Images must be non-empty and have the same shape.")
+    return float(np.mean((a - b) ** 2))
+
+
+def psnr(reference, test, peak=255.0):
+    """PSNR = 10*log10(peak^2 / MSE) in dB. Higher is better."""
+    if peak <= 0:
+        raise ValueError("peak must be positive.")
+    error = mse(reference, test)
+    if error == 0:
+        return float("inf")                       # identical images
+    return float(10 * np.log10(peak ** 2 / error))
+===== noise_generation.py =====
+"""Noise generation: Gaussian and salt-and-pepper noise.
+
+Gaussian noise:        y = x + n,  n ~ N(0, sigma^2)
+Salt & pepper noise:   a fraction p of pixels is set to 0 or 255.
+"""
+import numpy as np
+
+
+def add_gaussian_noise(image: np.ndarray, sigma: float = 20.0,
+                       seed=None) -> np.ndarray:
+    """Add zero-mean Gaussian noise; result is clipped to [0, 255] (float)."""
+    if sigma < 0:
+        raise ValueError("sigma must be >= 0.")
+    rng = np.random.default_rng(seed)
+    f = image.astype(np.float64)
+    return np.clip(f + rng.normal(0.0, sigma, f.shape), 0, 255)
+
+
+def add_salt_pepper_noise(image: np.ndarray, amount: float = 0.05,
+                          seed=None) -> np.ndarray:
+    """Set a fraction `amount` of pixels to 0 (pepper) or 255 (salt)."""
+    if not 0.0 <= amount <= 1.0:
+        raise ValueError("amount must be in [0, 1].")
+    rng = np.random.default_rng(seed)
+    out = image.astype(np.float64).copy()
+    r = rng.random(out.shape)
+    out[r < amount / 2] = 0.0                       # pepper
+    out[(r >= amount / 2) & (r < amount)] = 255.0   # salt
+    return out
+
+===== z_transform.py =====
+"""Z-transform analysis of the project's FIR and IIR filters.
+
+X(z) = sum_n x[n] z^-n          H(z) = B(z) / A(z)
+H(z) = k * prod(z - z_i) / prod(z - p_i)
+Evaluating H on the unit circle z = e^{jw} gives the frequency response.
+"""
+import numpy as np
+
+_TOL = 1e-12   # relative size below which a coefficient is treated as 0
+
+
+def _validate(b, a):
+    """Return b, a as float arrays normalized so that a[0] = 1."""
+    b = np.atleast_1d(np.asarray(b, dtype=np.float64))
+    a = np.atleast_1d(np.asarray(a, dtype=np.float64))
+    if b.ndim != 1 or a.ndim != 1 or b.size == 0 or a.size == 0:
+        raise ValueError("b and a must be non-empty 1D sequences.")
+    if not (np.all(np.isfinite(b)) and np.all(np.isfinite(a))):
+        raise ValueError("b and a must be finite.")
+    if a[0] == 0:
+        raise ValueError("a[0] must be non-zero.")
+    if not np.any(b):
+        raise ValueError("b must not be all zeros.")
+    return b / a[0], a / a[0]
+
+
+# ----------------------------------------------------- Z-transform / H(z)
+def ztransform_at(x, z) -> complex:
+    """X(z) = sum x[n] z^-n for a finite sequence, evaluated at one point."""
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim != 1 or x.size == 0:
+        raise ValueError("x must be a non-empty 1D sequence.")
+    if z == 0:
+        raise ValueError("z must be non-zero.")
+    # Horner's rule on the polynomial in z^-1 (np.polyval wants the
+    # highest power first, hence the reversal).
+    return np.polyval(x[::-1], 1.0 / complex(z))
+
+
+def evaluate_H(b, a, z):
+    """H(z) = B(z^-1) / A(z^-1) at any complex point(s) z."""
+    b, a = _validate(b, a)
+    zinv = 1.0 / np.asarray(z, dtype=np.complex128)
+    return np.polyval(b[::-1], zinv) / np.polyval(a[::-1], zinv)
+
+
+def unit_circle_response(b, a, num_points: int = 512):
+    """H on the unit circle z = e^{jw}, w in [0, pi]: the frequency response."""
+    w = np.linspace(0, np.pi, num_points)
+    return w, evaluate_H(b, a, np.exp(1j * w))
+
+
+def _poly_text(c, digits, max_terms):
+    parts = []
+    for k, ck in enumerate(c):
+        if abs(ck) < _TOL:
+            continue
+        body = f"{abs(ck):.{digits}f}" + ("" if k == 0 else f" z^-{k}")
+        parts.append(("-" if ck < 0 else "+", body))
+    if not parts:
+        return "0"
+    truncated = max_terms is not None and len(parts) > max_terms
+    if truncated:
+        parts = parts[:max_terms]
+    text = ("-" if parts[0][0] == "-" else "") + parts[0][1]
+    for sign, body in parts[1:]:
+        text += f" {sign} {body}"
+    return text + (" + ..." if truncated else "")
+
+
+def transfer_function_string(b, a, digits: int = 4, max_terms=None) -> str:
+    """Human-readable H(z); max_terms shortens long FIR numerators."""
+    b, a = _validate(b, a)
+    num = _poly_text(b, digits, max_terms)
+    if len(a) == 1:                       # FIR: denominator is 1
+        return f"H(z) = {num}"
+    return f"H(z) = ({num}) / ({_poly_text(a, digits, max_terms)})"
+
+
+# ------------------------------------------------------ poles and zeros
+def _roots_and_leading(c):
+    """Roots of a polynomial in z (highest power first) and its leading coef.
+
+    Coefficients that are numerically zero (e.g. h[0] ~ 1e-18 of a
+    windowed-sinc FIR) are cleaned first. Without this, np.roots would
+    return a meaningless zero of size ~1e15.
+    """
+    c = np.array(c, dtype=np.float64)
+    small = np.abs(c) < _TOL * np.max(np.abs(c))
+    c[small] = 0.0
+    c = c[np.flatnonzero(~small)[0]:]       # drop negligible leading coefs
+    return np.roots(c), c[0]                # trailing zeros -> roots at z=0
+
+
+def zpk(b, a):
+    """Return (zeros, poles, gain) so that H(z) = k prod(z-z_i)/prod(z-p_i).
+
+    b and a are padded to the same length first, so every pole/zero at
+    z = 0 is counted (an M-tap FIR has M-1 poles at the origin).
+    """
+    b, a = _validate(b, a)
+    n = max(len(b), len(a))
+    b = np.pad(b, (0, n - len(b)))
+    a = np.pad(a, (0, n - len(a)))
+    zeros, kb = _roots_and_leading(b)
+    poles, ka = _roots_and_leading(a)
+    return zeros, poles, kb / ka
+
+
+def stability_report(b, a) -> dict:
+    """Stability of a causal filter: stable iff every |pole| < 1."""
+    _, poles, _ = zpk(b, a)
+    max_radius = float(np.max(np.abs(poles))) if poles.size else 0.0
+    return {"poles": poles, "max_radius": max_radius,
+            "margin": 1.0 - max_radius, "stable": max_radius < 1.0}
+
+
+# --------------------------------------------------------------- plotting
+def plot_pole_zero(ax, zeros, poles, title: str = ""):
+    """Pole-zero plot with the unit circle; repeated roots show as 'xN'."""
+    zeros, poles = np.asarray(zeros), np.asarray(poles)
+    t = np.linspace(0, 2 * np.pi, 400)
+    ax.plot(np.cos(t), np.sin(t), "k--", lw=0.8)
+    ax.axhline(0, color="gray", lw=0.5); ax.axvline(0, color="gray", lw=0.5)
+    ax.scatter(zeros.real, zeros.imag, facecolors="none",
+               edgecolors="tab:blue", s=55, label="zeros")
+    ax.scatter(poles.real, poles.imag, marker="x", color="tab:red",
+               s=55, label="poles")
+    for pts, dy in ((zeros, 8), (poles, -14)):
+        counts = {}
+        for p in pts:
+            key = (round(p.real, 2) + 0.0, round(p.imag, 2) + 0.0)
+            counts[key] = counts.get(key, 0) + 1
+        for (x, y), n in counts.items():
+            if n > 1:
+                ax.annotate(f"x{n}", (x, y), textcoords="offset points",
+                            xytext=(6, dy), fontsize=9)
+    allpts = np.concatenate([zeros, poles, [1.0]])
+    lim = min(max(1.5, 1.2 * float(np.max(np.abs(allpts)))), 3.0)
+    ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_aspect("equal")
+    ax.set_title(title); ax.set_xlabel("Re(z)"); ax.set_ylabel("Im(z)")
+    ax.legend(loc="lower left", fontsize=8); ax.grid(True, alpha=0.3)
+===== __init__.py =====
+===== main.py =====
